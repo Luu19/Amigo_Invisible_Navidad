@@ -321,7 +321,7 @@
   function openModal(nodes, { dismiss = true, wide = false, focus = true } = {}) {
     dismissable = dismiss;
     dlg.className = 'dialog' + (wide ? ' left' : '');
-    dlg.replaceChildren(...nodes);
+    dlg.replaceChildren(...nodes.filter(n => n != null && n !== false));   // sin huecos vacíos (se verían como "null")
     modalEl.hidden = false;
     document.body.classList.add('lock');
     const b = focus ? dlg.querySelector('input, textarea, button') : null;
@@ -506,8 +506,7 @@
 
     if (tab === 'recibidas') {
       /* ---------- Pistas que recibí ---------- */
-      const items = d.received.map(x =>
-        h('li', { class: 'pista' }, h('span', { text: x.t }), h('small', { text: fmtDate(x.d) })));
+      const items = d.received.map(x => h('li', { class: 'pista' }, h('span', { text: x.t })));
       body = [
         h('h2', { id: 'dlg-title', text: 'Pistas para mí' }),
         h('p', { class: 'muted', text: 'Te las deja tu amigo invisible. Llegan sin su nombre.' }),
