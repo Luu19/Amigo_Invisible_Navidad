@@ -150,6 +150,30 @@
   }
   .hint { color: var(--muted); font-size: 14px; }
 
+  /* pistas */
+  .tile.new { box-shadow: 0 0 0 3px var(--gold), 0 2px 0 rgba(0,0,0,.25); }
+  .tile.new .tile-sub { font-weight: 700; }
+  .dialog h3 { margin: 20px 0 6px; font-size: 16px; }
+  .dialog .link { color: var(--muted); }
+  .inp.short { min-height: 84px; }
+  .plist { list-style: none; margin: 8px 0 0; padding: 0; }
+  .pista {
+    background: #fff; border: 1px solid rgba(43,33,24,.12); border-radius: 12px;
+    padding: 10px 12px; margin: 8px 0; font-size: 15px; overflow-wrap: anywhere;
+  }
+  .pista small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .pista .link { display: block; padding: 6px 0 0; font-size: 13px; }
+  .counter { text-align: right; font-size: 12px; color: var(--muted); margin: 4px 0 0 !important; }
+  .ok { color: #1f6b3a; font-weight: 600; margin: 8px 0 0 !important; }
+  .dialog .result { text-align: left; }
+  .tabs { display: flex; gap: 6px; background: rgba(43,33,24,.08); padding: 4px; border-radius: 12px; margin: 0 0 18px; }
+  .tab {
+    flex: 1; appearance: none; border: 0; background: transparent; font: inherit; font-weight: 600; font-size: 14px;
+    padding: 10px 6px; border-radius: 9px; color: var(--muted); cursor: pointer;
+  }
+  .tab[aria-selected="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,.18); }
+  .tab:focus-visible { outline: 3px solid var(--gold); outline-offset: 1px; }
+
   @media (prefers-reduced-motion: reduce) {
     .snow { display: none; }
     * { animation: none !important; transition: none !important; }
@@ -257,16 +281,35 @@
     return t;
   }
 
+  // Pistas: cuántas recibí (según el servidor) y cuántas ya vi en este celu
+  let inbox = {};
+  let inboxFor = null;
+  const seenKey = i => 'ai-seen-' + S.id + '-' + i;
+  const getSeen = i => Number(store.get(seenKey(i)) || 0);
+  const setSeen = (i, n) => store.set(seenKey(i), String(n));
+  const unread = i => Math.max(0, (inbox[i] || 0) - getSeen(i));
+
+  async function updateInbox() {
+    if (!S || !S.configured) return;
+    if (inboxFor !== S.id) { inbox = {}; inboxFor = S.id; }
+    for (let i = 0; i < S.names.length; i++) {
+      if (!isMine(i)) continue;
+      const r = await safeApi('inbox', { i, id: S.id, tok: getTok(i) });
+      if (r.ok) inbox[i] = r.n;
+    }
+  }
+
   async function refresh(force) {
     if (!apiConfigured) return;
     const r = await safeApi('state');
     if (r.ok) {
       offline = false;
       S = r;
+      await updateInbox();
     } else {
       offline = true;
     }
-    const key = JSON.stringify([S, offline]);
+    const key = JSON.stringify([S, offline, inbox]);
     if (force || key !== lastKey) { lastKey = key; render(); }
   }
 
@@ -275,14 +318,15 @@
   const dlg = $('#dlg');
   let dismissable = true;
 
-  function openModal(nodes, { dismiss = true, wide = false } = {}) {
+  function openModal(nodes, { dismiss = true, wide = false, focus = true } = {}) {
     dismissable = dismiss;
     dlg.className = 'dialog' + (wide ? ' left' : '');
     dlg.replaceChildren(...nodes);
     modalEl.hidden = false;
     document.body.classList.add('lock');
-    const b = dlg.querySelector('input, textarea, button');
+    const b = focus ? dlg.querySelector('input, textarea, button') : null;
     if (b) b.focus();
+    else { dlg.setAttribute('tabindex', '-1'); dlg.focus(); }   // sin abrir el teclado en el celu
   }
   function closeModal() {
     modalEl.hidden = true;
@@ -346,10 +390,13 @@
           // No se muestra quién ya sacó ni quién falta: todos los nombres se ven igual,
           // salvo el propio en el celu desde el que se sacó.
           const mine = isMine(i);
-          const sub = mine ? '👁 Ver mi resultado' : 'Tocá si sos vos';
+          const nu = mine ? unread(i) : 0;
+          const sub = !mine ? 'Tocá si sos vos'
+            : nu > 0 ? '🔔 ' + nu + (nu === 1 ? ' pista nueva' : ' pistas nuevas')
+            : '👁 Mi resultado y pistas';
           return h('button', {
-            class: 'tile' + (mine ? ' mine' : ''), type: 'button',
-            onclick: () => (mine ? viewResult(i) : openConfirm(i))
+            class: 'tile' + (mine ? ' mine' : '') + (nu > 0 ? ' new' : ''), type: 'button',
+            onclick: () => (mine ? openPanel(i) : openConfirm(i))
           },
             h('span', { class: 'tile-name', text: n }),
             h('span', { class: 'tile-sub', text: sub }));
@@ -402,26 +449,123 @@
       showError(res);
     } else {
       markMine(i);
-      showResult(S.names[i], res.result);
+      openPanel(i, res.result);
     }
     refresh(true);
   }
 
-  async function viewResult(i) {
-    openModal([h('h2', { id: 'dlg-title', text: 'Un momento…' })], { dismiss: false });
-    const res = await safeApi('draw', { i, id: S.id, tok: getTok(i) });
-    if (!res.ok) { showError(res); refresh(true); return; }
+  /* ================= Mi panel: resultado y pistas ================= */
+  const fmtDate = d => new Date(d).toLocaleString('es-AR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+
+  async function openPanel(i, knownResult) {
+    const id = S.id;
+    const tok = getTok(i);
+    // Si hay pistas sin leer, se abre directo en "Pistas para mí"; si no, en "Mi amigo invisible"
+    const startTab = !knownResult && unread(i) > 0 ? 'recibidas' : 'amigo';
+    // Recién sacado: se muestra el resultado enseguida y las pistas se cargan aparte
+    if (knownResult) renderPanel(i, { result: knownResult, received: [], sent: [], max: 5, loading: true }, null, 'amigo');
+    else openModal([h('h2', { id: 'dlg-title', text: 'Un momento…' })], { dismiss: false });
+
+    const res = await safeApi('pistas', { i, id, tok });
+    if (modalEl.hidden) return;   // la cerró antes de que llegara la respuesta
+    if (!res.ok) {
+      if (knownResult) renderPanel(i, { result: knownResult, received: [], sent: [], max: 5, failed: true }, null, 'amigo');
+      else { showError(res); refresh(true); }
+      return;
+    }
     markMine(i);
-    showResult(S.names[i], res.result);
+    inbox[i] = res.received.length;
+    renderPanel(i, res, null, startTab);
   }
 
-  function showResult(giver, receiver) {
-    openModal([
-      h('p', { class: 'eyebrow', text: giver + ', tu amigo invisible es' }),
-      h('h2', { id: 'dlg-title', class: 'result', text: receiver }),
-      h('p', { class: 'muted', text: 'Si después te olvidás, volvé a entrar desde este mismo celular y tocá tu nombre para verlo de nuevo.' }),
-      h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', text: 'Listo', onclick: closeModal }))
-    ], { dismiss: false });
+  function renderPanel(i, d, flash, tab = 'amigo') {
+    const keepScroll = dlg.scrollTop;
+    const id = S.id;
+    const ready = !d.loading && !d.failed;
+
+    // Ver la pestaña "Pistas para mí" da las pistas por leídas y apaga el aviso de la lista
+    if (tab === 'recibidas' && ready) {
+      setSeen(i, d.received.length);
+      inbox[i] = d.received.length;
+      render();
+    }
+    const hasNew = tab !== 'recibidas' && ready && d.received.length > getSeen(i);
+
+    const tabBtn = (key, label) => h('button', {
+      class: 'tab', type: 'button', role: 'tab', 'aria-selected': tab === key ? 'true' : 'false',
+      text: label, onclick: () => { if (tab !== key) { renderPanel(i, d, null, key); dlg.scrollTop = 0; } }
+    });
+    const tabs = h('div', { class: 'tabs', role: 'tablist' },
+      tabBtn('amigo', 'Mi amigo invisible'),
+      tabBtn('recibidas', (hasNew ? '🔔 ' : '') + 'Pistas para mí' + (d.received.length ? ' (' + d.received.length + ')' : '')));
+
+    const closeBtn = h('div', { class: 'actions' },
+      h('button', { class: 'btn ghost', type: 'button', text: 'Cerrar', onclick: closeModal }));
+
+    let body;
+
+    if (tab === 'recibidas') {
+      /* ---------- Pistas que recibí ---------- */
+      const items = d.received.map(x =>
+        h('li', { class: 'pista' }, h('span', { text: x.t }), h('small', { text: fmtDate(x.d) })));
+      body = [
+        h('h2', { id: 'dlg-title', text: 'Pistas para mí' }),
+        h('p', { class: 'muted', text: 'Te las deja tu amigo invisible. Llegan sin su nombre.' }),
+        items.length
+          ? h('ul', { class: 'plist' }, items)
+          : h('p', { class: 'muted', text: d.loading ? 'Cargando…' : 'Todavía no recibiste pistas. Cuando te dejen una, aparece acá.' })
+      ];
+    } else {
+      /* ---------- Mi amigo invisible: resultado + dejar pistas ---------- */
+      const left = d.max - d.sent.length;
+      const blocked = left <= 0 || !ready;
+      const draft = h('textarea', {
+        class: 'inp short', maxlength: '200', rows: '3', disabled: blocked,
+        'aria-label': 'Pista para tu amigo invisible', placeholder: 'Escribí una pista sin decir tu nombre…'
+      });
+      const counter = h('p', { class: 'counter', text: '0/200' });
+      draft.addEventListener('input', () => { counter.textContent = draft.value.length + '/200'; });
+      const note = flash ? h('p', { class: 'ok', role: 'status', text: flash }) : null;
+      const err = h('p', { class: 'err', role: 'alert', text: d.failed ? 'No pude cargar las pistas. Cerrá y volvé a abrir.' : '' });
+      const send = h('button', { class: 'btn primary', type: 'button', text: 'Enviar pista', disabled: blocked });
+
+      send.addEventListener('click', async () => {
+        const text = draft.value.trim().replace(/\s+/g, ' ');
+        if (!text) { err.textContent = 'Escribí algo para la pista.'; return; }
+        if (encodeURIComponent(text).length > 1200) { err.textContent = 'La pista tiene demasiados caracteres especiales. Acortala.'; return; }
+        send.disabled = true; err.textContent = '';
+        const res = await safeApi('pista_send', { i, id, tok: getTok(i), text });
+        if (res.ok) renderPanel(i, res, '✓ Pista enviada. Le llega sin tu nombre.', 'amigo');
+        else { send.disabled = false; err.textContent = res.error; }
+      });
+
+      const sentItems = d.sent.map(x => {
+        let armed = false;
+        const del = h('button', { class: 'link', type: 'button', text: 'Borrar' });
+        del.addEventListener('click', async () => {
+          if (!armed) { armed = true; del.textContent = 'Tocá otra vez para borrar'; return; }
+          del.disabled = true;
+          const res = await safeApi('pista_del', { i, id, tok: getTok(i), h: x.h });
+          if (res.ok) renderPanel(i, res, 'Pista borrada.', 'amigo');
+          else { del.disabled = false; err.textContent = res.error; }
+        });
+        return h('li', { class: 'pista' }, h('span', { text: x.t }), h('small', { text: fmtDate(x.d) }), del);
+      });
+
+      body = [
+        h('p', { class: 'eyebrow', text: S.names[i] + ', tu amigo invisible es' }),
+        h('h2', { id: 'dlg-title', class: 'result', text: d.result }),
+        h('h3', { text: 'Dejale una pista' }),
+        h('p', { class: 'muted', text: 'Le llega sin tu nombre. Te quedan ' + Math.max(left, 0) + ' de ' + d.max + '.' }),
+        draft, counter, note, err,
+        h('div', { class: 'actions' }, send),
+        sentItems.length ? h('h3', { text: 'Las que ya mandaste' }) : null,
+        sentItems.length ? h('ul', { class: 'plist' }, sentItems) : null
+      ];
+    }
+
+    openModal([tabs, ...body, closeBtn], { dismiss: false, wide: true, focus: false });
+    dlg.scrollTop = keepScroll;
   }
 
   function showError(res) {
