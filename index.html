@@ -163,6 +163,17 @@
   }
   .pista small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; }
   .pista .link { display: block; padding: 6px 0 0; font-size: 13px; }
+  .who {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    background: #fff; border: 1px solid rgba(43,33,24,.12); border-radius: 12px;
+    padding: 10px 12px; margin: 8px 0; font-size: 15px;
+  }
+  .who b { font-weight: 600; overflow-wrap: anywhere; }
+  .who .link { flex: 0 0 auto; padding: 4px 0; font-size: 13.5px; color: var(--red-d); }
+  .warn-box {
+    background: #f3d5ce; color: #5a1a12; border-radius: 12px;
+    padding: 11px 13px; font-size: 14px; margin: 8px 0 0;
+  }
   .counter { text-align: right; font-size: 12px; color: var(--muted); margin: 4px 0 0 !important; }
   .ok { color: #1f6b3a; font-weight: 600; margin: 8px 0 0 !important; }
   .dialog .result { text-align: left; }
@@ -203,7 +214,7 @@
 
   /* ================= CONFIGURACIÓN ================= */
   // Pegá acá la URL de tu Apps Script (termina en /exec). Ver instrucciones.
-  const API_URL = 'https://script.google.com/macros/s/AKfycby8s76KMn-rtQcatuD7go53-4FSmaqdw6K57QsBXYZuMY9HbFLuV9Dl2nMVWPSEj_Fu/exec';
+  const API_URL = 'PEGAR_AQUI_LA_URL_DE_APPS_SCRIPT';
   const POLL_MS = 5000;   // cada cuánto se actualiza la lista
 
   /* ================= Utilidades ================= */
@@ -321,7 +332,7 @@
   function openModal(nodes, { dismiss = true, wide = false, focus = true } = {}) {
     dismissable = dismiss;
     dlg.className = 'dialog' + (wide ? ' left' : '');
-    dlg.replaceChildren(...nodes.filter(n => n != null && n !== false));   // sin huecos vacíos (se verían como "null")
+    dlg.replaceChildren(...nodes.flat().filter(n => n != null && n !== false));   // sin huecos vacíos (se verían como "null")
     modalEl.hidden = false;
     document.body.classList.add('lock');
     const b = focus ? dlg.querySelector('input, textarea, button') : null;
@@ -604,7 +615,7 @@
     ], { wide: true });
   }
 
-  function openAdminPanel(msg) {
+  async function openAdminPanel(msg, adm) {
     const pin = session.get('ai-pin') || '';
     const started = S && S.configured && S.started;
     const configured = S && S.configured;
@@ -613,7 +624,7 @@
       placeholder: 'Un nombre por línea\nAna\nBeto\nCaro…'
     });
     area.value = configured ? S.names.join('\n') : '';
-    const err = h('p', { class: 'err', role: 'alert', text: msg || '' });
+    const err = h('p', { class: 'err', role: 'alert', text: (msg && msg.indexOf('✓') !== 0) ? msg : '' });
     const save = h('button', { class: 'btn primary', type: 'button', text: configured ? 'Guardar nombres' : 'Crear sorteo' });
     let armed = false;
     const reset = h('button', { class: 'btn ghost', type: 'button', text: 'Reiniciar sorteo' });
@@ -647,15 +658,51 @@
       : started ? 'Ya sacaron ' + S.drawnCount + ' de ' + S.names.length + '. Los nombres no se pueden editar una vez empezado el sorteo; para cambiarlos hay que reiniciarlo.'
       : 'Todavía nadie sacó: podés corregir los nombres y guardar (el sorteo se vuelve a armar).';
 
+    // Recuperar el acceso de quien sacó en incógnito o borró los datos del navegador
+    let recovery = null;
+    if (started) {
+      if (!adm) {
+        recovery = [h('h3', { text: 'Si alguien perdió el acceso' }), h('p', { class: 'muted', text: 'Cargando…' })];
+      } else {
+        const drew = S.names.map((n, i) => ({ n, i })).filter(x => adm.drawn[x.i]);
+        recovery = [
+          h('h3', { text: 'Si alguien perdió el acceso' }),
+          h('p', { class: 'muted', text: 'Liberá su nombre y que vuelva a tocarlo desde un navegador normal. Le sale el mismo amigo invisible y conserva sus pistas.' }),
+          h('div', {}, drew.map(x => {
+            let armed = false;
+            const btn = h('button', { class: 'link', type: 'button', text: 'Liberar' });
+            btn.addEventListener('click', async () => {
+              if (!armed) { armed = true; btn.textContent = 'Tocá otra vez'; return; }
+              btn.disabled = true;
+              const res = await safeApi('unlock', { pin, i: x.i });
+              if (res.ok) { await refresh(true); openAdminPanel('✓ Listo: ' + x.n + ' ya puede volver a tocar su nombre.', res); }
+              else { btn.disabled = false; err.textContent = res.error; }
+            });
+            return h('div', { class: 'who' }, h('b', { text: x.n }), btn);
+          })),
+          h('p', { class: 'warn-box', text: 'Mientras esté liberado, cualquiera que toque ese nombre va a ver su amigo invisible. Avisale que entre en ese momento.' })
+        ];
+      }
+    }
+
+    const okMsg = msg && msg.indexOf('✓') === 0;
     openModal([
       h('h2', { id: 'dlg-title', text: 'Organizadora' }),
       h('p', { class: 'muted', text: info }),
-      area, err,
+      okMsg ? h('p', { class: 'ok', role: 'status', text: msg }) : null,
+      area,
+      okMsg ? null : err,
+      recovery,
       h('div', { class: 'actions' },
         started ? null : save,
         configured ? reset : null,
         h('button', { class: 'btn ghost', type: 'button', text: 'Cerrar', onclick: closeModal }))
     ], { wide: true });
+
+    if (started && !adm) {
+      const res = await safeApi('admin_state', { pin });
+      if (!modalEl.hidden && res.ok && res.configured) openAdminPanel(msg, res);
+    }
   }
 
   /* ================= Arranque ================= */
